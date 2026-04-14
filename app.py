@@ -2,6 +2,7 @@
 老照片修复 - Web GUI
 =====================
 基于 Gradio，支持拖拽上传、参数调节、修复前后对比。
+支持两步修复法 + CodeFormer/GFPGAN 双引擎。
 
 启动: python app.py
 访问: http://localhost:7860
@@ -10,7 +11,6 @@
 import os
 import time
 import warnings
-import tempfile
 import numpy as np
 import cv2
 import torch
@@ -19,134 +19,69 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
-# ── 全局变量（延迟加载模型）───────────────────────────────────────
-_upsampler_x4 = None
-_upsampler_x2 = None
-_face_enhancer_x4 = None
-_face_enhancer_x2 = None
+from restore import (
+    create_upsampler,
+    restore_two_pass,
+    restore_one_pass,
+    ensure_weight,
+)
 
-WEIGHT_DIR = Path(__file__).parent / "weights"
+# ── 全局缓存 ─────────────────────────────────────────────────────
+_upsamplers = {}
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
-MODEL_URLS = {
-    "RealESRGAN_x4plus": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
-    "RealESRGAN_x2plus": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
-    "GFPGANv1.4":        "https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
-}
 
-
-def ensure_weight(name: str) -> Path:
-    filename = name + ".pth"
-    path = WEIGHT_DIR / filename
-    if path.exists():
-        return path
-    url = MODEL_URLS.get(name)
-    if not url:
-        raise FileNotFoundError(f"未知模型: {name}")
-    WEIGHT_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"  [下载] {filename} from {url}")
-    torch.hub.download_url_to_file(url, str(path), progress=True)
-    return path
-
-
-def get_models(scale: int, face_enhance: bool):
-    """获取或创建模型实例（懒加载 + 缓存）"""
-    from basicsr.archs.rrdbnet_arch import RRDBNet
-    from realesrgan import RealESRGANer
-    from gfpgan import GFPGANer
-
-    global _upsampler_x4, _upsampler_x2, _face_enhancer_x4, _face_enhancer_x2
-
-    if scale == 4:
-        if _upsampler_x4 is None:
-            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64,
-                            num_block=23, num_grow_ch=32, scale=4)
-            model_path = ensure_weight("RealESRGAN_x4plus")
-            _upsampler_x4 = RealESRGANer(
-                scale=4, model_path=str(model_path), model=model,
-                tile=400, tile_pad=10, pre_pad=0, half=True, gpu_id=0,
-            )
-        upsampler = _upsampler_x4
-
-        if face_enhance:
-            if _face_enhancer_x4 is None:
-                gfpgan_path = ensure_weight("GFPGANv1.4")
-                _face_enhancer_x4 = GFPGANer(
-                    model_path=str(gfpgan_path), upscale=4, arch="clean",
-                    channel_multiplier=2, bg_upsampler=_upsampler_x4,
-                )
-            return upsampler, _face_enhancer_x4
-        return upsampler, None
-
-    else:  # scale == 2
-        if _upsampler_x2 is None:
-            model = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64,
-                            num_block=23, num_grow_ch=32, scale=2)
-            model_path = ensure_weight("RealESRGAN_x2plus")
-            _upsampler_x2 = RealESRGANer(
-                scale=2, model_path=str(model_path), model=model,
-                tile=400, tile_pad=10, pre_pad=0, half=True, gpu_id=0,
-            )
-        upsampler = _upsampler_x2
-
-        if face_enhance:
-            if _face_enhancer_x2 is None:
-                gfpgan_path = ensure_weight("GFPGANv1.4")
-                _face_enhancer_x2 = GFPGANer(
-                    model_path=str(gfpgan_path), upscale=2, arch="clean",
-                    channel_multiplier=2, bg_upsampler=_upsampler_x2,
-                )
-            return upsampler, _face_enhancer_x2
-        return upsampler, None
+def get_upsampler(scale: int):
+    if scale not in _upsamplers:
+        _upsamplers[scale] = create_upsampler(scale)
+    return _upsamplers[scale]
 
 
 # ── 核心修复函数 ─────────────────────────────────────────────────
-def restore(input_image, scale, face_enhance, fidelity, progress=gr.Progress()):
-    """修复单张图片，返回 (修复后图片, 状态信息)"""
+def restore(input_image, scale, engine, face_enhance, fidelity, two_pass, progress=gr.Progress()):
+    """修复单张图片"""
     if input_image is None:
         raise gr.Error("请先上传一张图片！")
 
-    progress(0.1, desc="加载模型...")
-
-    # Gradio 传入的是 numpy array (RGB)
     img_rgb = input_image
     h, w = img_rgb.shape[:2]
-
-    # 转 BGR 给 OpenCV 系的模型
     img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
 
-    progress(0.3, desc="模型加载完成，开始修复...")
-    upsampler, face_enhancer_model = get_models(scale, face_enhance)
+    progress(0.1, desc="加载超分模型...")
+    upsampler = get_upsampler(scale)
 
     t0 = time.time()
 
-    if face_enhancer_model is not None:
-        _, _, output_bgr = face_enhancer_model.enhance(
-            img_bgr, has_aligned=False, only_center_face=False,
-            paste_back=True, weight=fidelity,
-        )
+    if face_enhance:
+        if two_pass:
+            progress(0.2, desc="[1/2] Real-ESRGAN 整体超分...")
+            # 两步修复
+            output_bgr = restore_two_pass(img_bgr, upsampler, engine, fidelity)
+        else:
+            progress(0.2, desc="一步修复中...")
+            output_bgr = restore_one_pass(img_bgr, upsampler, engine, fidelity)
     else:
+        progress(0.2, desc="Real-ESRGAN 超分中...")
         output_bgr, _ = upsampler.enhance(img_bgr, outscale=scale)
 
     elapsed = time.time() - t0
     oh, ow = output_bgr.shape[:2]
 
     progress(0.9, desc="保存结果...")
-
-    # 转回 RGB 给 Gradio 显示
     output_rgb = cv2.cvtColor(output_bgr, cv2.COLOR_BGR2RGB)
 
-    # 同时保存到 output 目录
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     save_path = OUTPUT_DIR / f"restored_{timestamp}.png"
     cv2.imwrite(str(save_path), output_bgr)
 
+    mode_str = "两步修复" if (face_enhance and two_pass) else ("一步修复" if face_enhance else "仅超分")
     info = (
         f"✅ 修复完成！\n"
         f"原始尺寸: {w} × {h}\n"
-        f"输出尺寸: {ow} × {oh} ({scale}x 放大)\n"
-        f"人脸增强: {'开启' if face_enhance else '关闭'}"
+        f"输出尺寸: {ow} × {oh} ({scale}x)\n"
+        f"修复模式: {mode_str}\n"
+        f"人脸引擎: {engine if face_enhance else '无'}"
         + (f" (保真度 {fidelity})" if face_enhance else "") + "\n"
         f"耗时: {elapsed:.1f} 秒\n"
         f"已保存: {save_path.name}"
@@ -156,15 +91,14 @@ def restore(input_image, scale, face_enhance, fidelity, progress=gr.Progress()):
     return output_rgb, info
 
 
-def restore_batch(input_files, scale, face_enhance, fidelity, progress=gr.Progress()):
-    """批量修复多张图片"""
+def restore_batch(input_files, scale, engine, face_enhance, fidelity, two_pass, progress=gr.Progress()):
+    """批量修复"""
     if not input_files:
         raise gr.Error("请先上传图片！")
 
     results = []
     total = len(input_files)
-
-    upsampler, face_enhancer_model = get_models(scale, face_enhance)
+    upsampler = get_upsampler(scale)
 
     for i, file_path in enumerate(input_files):
         progress((i + 0.5) / total, desc=f"修复中 [{i+1}/{total}]...")
@@ -173,16 +107,13 @@ def restore_batch(input_files, scale, face_enhance, fidelity, progress=gr.Progre
         if img_bgr is None:
             continue
 
-        t0 = time.time()
-        if face_enhancer_model is not None:
-            _, _, output_bgr = face_enhancer_model.enhance(
-                img_bgr, has_aligned=False, only_center_face=False,
-                paste_back=True, weight=fidelity,
-            )
+        if face_enhance:
+            if two_pass:
+                output_bgr = restore_two_pass(img_bgr, upsampler, engine, fidelity)
+            else:
+                output_bgr = restore_one_pass(img_bgr, upsampler, engine, fidelity)
         else:
             output_bgr, _ = upsampler.enhance(img_bgr, outscale=scale)
-
-        elapsed = time.time() - t0
 
         basename = Path(file_path).stem
         timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -213,27 +144,32 @@ CUSTOM_CSS = """
     font-size: 0.9em;
     line-height: 1.6;
 }
+.tip-box {
+    background: linear-gradient(135deg, #f5f3ff, #ede9fe);
+    border: 1px solid #c4b5fd;
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin: 8px 0;
+    font-size: 0.9em;
+}
 footer { display: none !important; }
 """
 
 with gr.Blocks(
     title="老照片修复",
     css=CUSTOM_CSS,
-    theme=gr.themes.Soft(
-        primary_hue="violet",
-        secondary_hue="blue",
-    ),
+    theme=gr.themes.Soft(primary_hue="violet", secondary_hue="blue"),
 ) as app:
 
     gr.HTML("""
     <div class="main-title">
         <h1>📸 老照片修复工具</h1>
-        <p style="color: #666; margin-top: -0.5em;">Real-ESRGAN 超分辨率 + GFPGAN 人脸增强 · RTX 4060 本地加速</p>
+        <p style="color: #666; margin-top: -0.5em;">Real-ESRGAN + CodeFormer/GFPGAN · 两步修复法 · 本地 GPU 加速</p>
     </div>
     """)
 
     with gr.Tabs():
-        # ── Tab 1: 单张修复（对比预览）──
+        # ── Tab 1: 单张修复 ──
         with gr.Tab("🖼️ 单张修复", id="single"):
             with gr.Row():
                 with gr.Column(scale=1):
@@ -243,28 +179,47 @@ with gr.Blocks(
                         height=400,
                         sources=["upload", "clipboard"],
                     )
+
+                    gr.HTML("""
+                    <div class="tip-box">
+                        💡 <b>合照建议</b>：开启「两步修复」+ CodeFormer 引擎，保真度 0.5~0.7
+                    </div>
+                    """)
+
                     with gr.Group():
                         scale_radio = gr.Radio(
-                            choices=[2, 4],
-                            value=4,
+                            choices=[2, 4], value=4,
                             label="放大倍数",
                             info="4x 效果更好，2x 速度更快",
                         )
+
+                        engine_radio = gr.Radio(
+                            choices=["codeformer", "gfpgan"],
+                            value="codeformer",
+                            label="人脸修复引擎",
+                            info="CodeFormer 更稳定（推荐合照），GFPGAN 速度更快",
+                        )
+
                         face_check = gr.Checkbox(
                             value=True,
                             label="人脸增强",
-                            info="开启后自动检测并修复所有人脸",
+                            info="自动检测并修复所有人脸",
                         )
+
+                        two_pass_check = gr.Checkbox(
+                            value=True,
+                            label="两步修复（推荐合照）",
+                            info="先超分再修脸，解决小脸变形问题",
+                        )
+
                         fidelity_slider = gr.Slider(
-                            minimum=0.0, maximum=1.0, value=0.5, step=0.1,
+                            minimum=0.0, maximum=1.0, value=0.5, step=0.05,
                             label="人脸保真度",
-                            info="越高越接近原图面貌，越低 AI 修复力度越大",
-                            visible=True,
+                            info="← AI 重建（更清晰） | 保留原貌（更真实）→",
                         )
+
                     restore_btn = gr.Button(
-                        "🚀 开始修复",
-                        variant="primary",
-                        size="lg",
+                        "🚀 开始修复", variant="primary", size="lg",
                     )
 
                 with gr.Column(scale=1):
@@ -277,20 +232,27 @@ with gr.Blocks(
                     status_text = gr.Textbox(
                         label="修复信息",
                         interactive=False,
-                        lines=5,
+                        lines=7,
                         elem_classes=["info-box"],
                     )
 
-            # 人脸增强开关联动保真度滑块
+            # 联动显示/隐藏
+            def update_face_options(face_on):
+                return [
+                    gr.update(visible=face_on),  # engine
+                    gr.update(visible=face_on),  # two_pass
+                    gr.update(visible=face_on),  # fidelity
+                ]
+
             face_check.change(
-                fn=lambda x: gr.update(visible=x),
+                fn=update_face_options,
                 inputs=face_check,
-                outputs=fidelity_slider,
+                outputs=[engine_radio, two_pass_check, fidelity_slider],
             )
 
             restore_btn.click(
                 fn=restore,
-                inputs=[input_img, scale_radio, face_check, fidelity_slider],
+                inputs=[input_img, scale_radio, engine_radio, face_check, fidelity_slider, two_pass_check],
                 outputs=[output_img, status_text],
             )
 
@@ -305,91 +267,89 @@ with gr.Blocks(
                         height=200,
                     )
                     with gr.Group():
-                        batch_scale = gr.Radio(
-                            choices=[2, 4], value=4,
-                            label="放大倍数",
+                        batch_scale = gr.Radio(choices=[2, 4], value=4, label="放大倍数")
+                        batch_engine = gr.Radio(
+                            choices=["codeformer", "gfpgan"], value="codeformer",
+                            label="人脸修复引擎",
                         )
-                        batch_face = gr.Checkbox(
-                            value=True, label="人脸增强",
-                        )
+                        batch_face = gr.Checkbox(value=True, label="人脸增强")
+                        batch_two_pass = gr.Checkbox(value=True, label="两步修复")
                         batch_fidelity = gr.Slider(
-                            minimum=0.0, maximum=1.0, value=0.5, step=0.1,
+                            minimum=0.0, maximum=1.0, value=0.5, step=0.05,
                             label="人脸保真度",
                         )
-                    batch_btn = gr.Button(
-                        "🚀 批量修复",
-                        variant="primary",
-                        size="lg",
-                    )
+                    batch_btn = gr.Button("🚀 批量修复", variant="primary", size="lg")
 
                 with gr.Column():
                     batch_gallery = gr.Gallery(
-                        label="修复结果",
-                        columns=3,
-                        height=400,
-                        object_fit="contain",
+                        label="修复结果", columns=3, height=400, object_fit="contain",
                     )
                     batch_status = gr.Textbox(
-                        label="状态",
-                        interactive=False,
-                        lines=2,
+                        label="状态", interactive=False, lines=2,
                         elem_classes=["info-box"],
                     )
 
             batch_btn.click(
                 fn=restore_batch,
-                inputs=[batch_input, batch_scale, batch_face, batch_fidelity],
+                inputs=[batch_input, batch_scale, batch_engine, batch_face, batch_fidelity, batch_two_pass],
                 outputs=[batch_gallery, batch_status],
             )
 
         # ── Tab 3: 使用说明 ──
         with gr.Tab("📖 使用说明", id="help"):
             gr.Markdown("""
-## 使用说明
+## 修复模式对比
 
-### 单张修复
-1. 上传或粘贴一张老照片
-2. 调整参数（放大倍数、人脸增强、保真度）
-3. 点击「开始修复」
-4. 修复结果会同时保存到 `output/` 目录
+| 模式 | 说明 | 适用场景 |
+|------|------|----------|
+| **两步修复** ✅ | 先整体超分，再在大图上修复人脸 | **多人合照**（人脸 < 100px）|
+| **一步修复** | 超分和人脸修复同时进行 | 单人照 / 人脸较大的照片 |
 
-### 批量修复
-1. 一次上传多张照片
-2. 点击「批量修复」
-3. 所有结果保存在 `output/` 目录
+### 为什么需要两步修复？
 
-### 参数说明
-| 参数 | 说明 |
-|------|------|
-| **放大倍数** | 4x 效果更好但更慢，2x 适合快速预览 |
-| **人脸增强** | 开启后使用 GFPGAN 专门修复人脸，合照必开 |
-| **人脸保真度** | 0 = AI 完全重建（更清晰但可能走样），1 = 完全保留原貌（更真实但增强较弱），**推荐 0.5~0.7** |
+合照中每个人的脸可能只有 20~50 像素。如果直接做人脸修复，模型拿到的信息量太少，
+只能"猜"出一张标准的 AI 脸，导致所有人长得一样。
 
-### 10+ 人合照建议
-- 放大倍数选 **4x**
-- 人脸增强 **开启**
-- 保真度先试 **0.5**，如果觉得脸不像再调到 **0.7~0.8**
-- 如果原图很大（>2000px），先试 **2x** 看效果
+**两步修复**先把整张图放大 4 倍，此时每张脸变成 80~200 像素，
+然后再做人脸修复，模型能看到足够的原始特征，修复结果更真实。
 
-### 技术栈
-- **Real-ESRGAN x4plus** — 整体超分辨率（腾讯 ARC 开源）
-- **GFPGAN v1.4** — 人脸增强（腾讯 ARC 开源）
-- **RTX 4060 + CUDA** — 本地 GPU 加速
+## 引擎对比
+
+| 引擎 | 特点 | 推荐场景 |
+|------|------|----------|
+| **CodeFormer** ✅ | 保真度控制更精细，小脸更稳定 | 合照、老照片 |
+| **GFPGAN** | 速度快，增强力度大 | 单人照、快速预览 |
+
+## 参数建议
+
+### 10+ 人合照
+- ✅ 两步修复
+- 引擎: CodeFormer
+- 放大: 4x
+- 保真度: **0.5~0.7**（先试 0.5，不像再调高）
+
+### 2~3 人合照
+- 两步修复或一步修复都可以
+- 保真度: 0.5
+
+### 单人大头照
+- 一步修复即可
+- 任意引擎
+- 保真度: 0.3~0.5（AI 增强效果更明显）
             """)
 
     gr.HTML("""
     <div style="text-align: center; color: #999; font-size: 0.8em; padding: 1em;">
-        Real-ESRGAN + GFPGAN · 本地运行 · 数据不上传
+        Real-ESRGAN + CodeFormer/GFPGAN · 两步修复法 · 本地运行 · 数据不上传
     </div>
     """)
 
 
-# ── 启动 ─────────────────────────────────────────────────────────
 if __name__ == "__main__":
     app.launch(
         server_name="127.0.0.1",
         server_port=7860,
         share=False,
-        inbrowser=True,      # 自动打开浏览器
+        inbrowser=True,
         show_error=True,
     )
