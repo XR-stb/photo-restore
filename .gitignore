@@ -1,0 +1,37 @@
+# Model weights (too large for git, auto-downloaded on first run)
+weights/
+
+# Output directory
+output/
+
+# Input directory (user's photos)
+input/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Gradio
+flagged/
